@@ -1,0 +1,1482 @@
+#!/usr/bin/env bash
+# gentoo-install - menu-driven Gentoo Linux installer for amd64 live media.
+# https://wiki.gentoo.org/wiki/Handbook:AMD64
+#
+# One file, two roles:
+#   gentoo-install                 the TUI, run on the live system
+#   gentoo-install --chroot-stage  run by the installer inside the new system
+# shellcheck disable=SC2034  # settings are used through indirection
+
+set -uo pipefail
+VERSION=1.0.0
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+STATE_REL=/root/.gentoo-install          # state directory inside the new system
+RELENG_FPRS="13EBBDBEDE7A12775DFDB1BABB572E0E2D182910 D99EAC7379A850BCE47DA5F29E6438C817072058"
+
+TARGET=/mnt/gentoo
+LOG=/tmp/gentoo-install.log
+DRY_RUN=0
+
+############################## settings ##############################
+
+# Everything the menus can change. Secrets are kept in a separate list so
+# that "Save configuration" never writes them out.
+SETTINGS=(
+  KEYMAP XKB_LAYOUT LOCALES LANG_DEFAULT TIMEZONE HWCLOCK
+  MIRROR
+  DISK_MODE DISK ESP_MIB ROOT_FS SEPARATE_HOME ROOT_GIB LUKS TRIM
+  SWAP SWAP_GIB BTRFS_COMPRESS
+  M_ESP M_ESP_FORMAT M_BOOT M_ROOT M_HOME M_HOME_FORMAT M_SWAP M_GRUB_DISK
+  FLAVOR INIT
+  PKG_MODE BINHOST_ARCH FORCE_SOURCE UPDATE_WORLD KEYWORDS LICENSE
+  MARCH OPT_LEVEL EXTRA_CFLAGS LTO JOBS USE_FLAGS VIDEO_CARDS
+  KERNEL KCONFIG_BASE KCONFIG_FILE KCONFIG_MENU FIRMWARE MICROCODE CMDLINE_EXTRA
+  BOOTLOADER GRUB_REMOVABLE OS_PROBER BOOT_TIMEOUT
+  HOSTNAME_NEW NETWORK
+  USERS PRIV_TOOL
+  DESKTOP DM AUDIO
+  SERVICES EXTRA_PKGS
+)
+SECRETS=(ROOT_HASH USER_HASHES LUKS_PASS)
+
+mem_gib() { awk '/^MemTotal/{print int($2/1048576)+1}' /proc/meminfo; }
+
+default_jobs() {
+  # Roughly 2 GiB of RAM per compiler job, capped at the thread count.
+  local n m; n=$(nproc); m=$(( ($(mem_gib) + 1) / 2 ))
+  (( m < 1 )) && m=1
+  echo $(( n < m ? n : m ))
+}
+
+detect_video() {
+  local out="" l
+  l=$(lspci -nn 2>/dev/null | grep -Ei 'vga|3d|display' || true)
+  grep -qi 'intel' <<<"$l" && out+=" intel"
+  grep -qiE 'amd|ati ' <<<"$l" && out+=" amdgpu radeonsi"
+  grep -qi 'nvidia' <<<"$l" && out+=" nouveau"
+  grep -qiE 'virtio|red hat|qxl' <<<"$l" && out+=" virgl"
+  grep -qi 'vmware' <<<"$l" && out+=" vmware"
+  echo "${out# }"
+}
+
+is_uefi()      { [[ -d /sys/firmware/efi ]]; }
+uefi_bits()    { cat /sys/firmware/efi/fw_platform_size 2>/dev/null || echo 64; }
+supports_v3()  { /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null | grep -q 'x86-64-v3 (supported'; }
+cpu_vendor()   { awk -F': ' '/^vendor_id/{print $2; exit}' /proc/cpuinfo; }
+
+set_defaults() {
+  KEYMAP=us XKB_LAYOUT=us LOCALES="en_US.UTF-8" LANG_DEFAULT=en_US.UTF-8
+  TIMEZONE=UTC HWCLOCK=UTC
+  MIRROR=https://distfiles.gentoo.org
+  DISK_MODE=wipe DISK="" ESP_MIB=1024 ROOT_FS=ext4 SEPARATE_HOME=no ROOT_GIB=60
+  LUKS=no TRIM=yes SWAP=file SWAP_GIB=4 BTRFS_COMPRESS=zstd
+  M_ESP="" M_ESP_FORMAT=no M_BOOT="" M_ROOT="" M_HOME="" M_HOME_FORMAT=no M_SWAP="" M_GRUB_DISK=""
+  FLAVOR=standard INIT=openrc
+  PKG_MODE=binary BINHOST_ARCH=x86-64 FORCE_SOURCE="" UPDATE_WORLD=yes
+  supports_v3 && BINHOST_ARCH=x86-64-v3
+  KEYWORDS=stable LICENSE=redistributable
+  MARCH=native OPT_LEVEL=-O2 EXTRA_CFLAGS="" LTO=no JOBS=$(default_jobs) USE_FLAGS=""
+  VIDEO_CARDS=$(detect_video)
+  KERNEL=dist-bin KCONFIG_BASE=live KCONFIG_FILE="" KCONFIG_MENU=no FIRMWARE=yes MICROCODE=no CMDLINE_EXTRA=""
+  [[ $(cpu_vendor) == GenuineIntel ]] && MICROCODE=yes
+  BOOTLOADER=grub GRUB_REMOVABLE=yes OS_PROBER=no BOOT_TIMEOUT=5
+  HOSTNAME_NEW=gentoo NETWORK=networkmanager
+  USERS="" PRIV_TOOL=sudo
+  DESKTOP=none DM=auto AUDIO=pipewire
+  SERVICES="cron syslog ntp" EXTRA_PKGS=""
+  ROOT_HASH="" USER_HASHES="" LUKS_PASS=""
+}
+
+save_settings() { # save_settings FILE [with-secrets]
+  local v list=("${SETTINGS[@]}")
+  # The LUKS passphrase is never written anywhere.
+  [[ ${2:-} == with-secrets ]] && list+=(ROOT_HASH USER_HASHES)
+  ( umask 077
+    { echo "# gentoo-install $VERSION configuration"
+      for v in "${list[@]}"; do printf '%s=%q\n' "$v" "${!v}"; done
+    } > "$1" )
+}
+
+load_settings() {
+  # Only accept known KEY=value lines, but note that values are shell-quoted
+  # and evaluated: load configuration files you trust.
+  local line key
+  while IFS= read -r line; do
+    [[ $line =~ ^([A-Z_]+)= ]] || continue
+    key=${BASH_REMATCH[1]}
+    [[ " ${SETTINGS[*]} ${SECRETS[*]} " == *" $key "* ]] || continue
+    eval "$line"
+  done < "$1"
+}
+
+############################## helpers ##############################
+
+msg()  { printf '\n\e[1;35m>>>\e[0m \e[1m%s\e[0m\n' "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '\e[1;33m !! %s\e[0m\n' "$*" >&2; }
+die()  { printf '\e[1;31m !! %s\e[0m\n' "$*" >&2; exit 1; }
+have() { command -v "$1" >/dev/null 2>&1; }
+
+run() { # execute, or only print in dry-run mode
+  if (( DRY_RUN )); then printf '    +'; printf ' %q' "$@"; echo; else "$@"; fi
+}
+
+# Run one installation step. On failure the user can retry, open a shell or
+# abort. The step runs in a subshell with "set -e"; this function must not be
+# called from a condition, since bash would then ignore "set -e" in the step.
+step() { # step "description" function
+  local rc ans
+  while :; do
+    msg "$1"
+    set +e; ( set -eE; "$2" ); rc=$?
+    (( rc == 0 )) && return 0
+    warn "Step failed (exit $rc): $1"
+    (( DRY_RUN )) && exit "$rc"
+    while :; do
+      printf '    [r]etry, open a [s]hell to fix it, [i]gnore, [a]bort? ' > /dev/tty
+      read -r ans < /dev/tty || ans=a
+      case $ans in
+        r|R) break ;;
+        s|S) echo "    Type 'exit' to come back here." > /dev/tty
+             bash -i < /dev/tty > /dev/tty 2>&1 || true ;;
+        i|I) return 0 ;;
+        a|A) exit 1 ;;
+      esac
+    done
+  done
+}
+
+user_field() { cut -d'|' -f"$2" <<<"$1"; }        # record, field number
+user_names() { [[ -n $USERS ]] && cut -d'|' -f1 <<<"$USERS"; }
+user_hash()  { awk -F'|' -v u="$1" '$1==u{print $2}' <<<"$USER_HASHES"; }
+has_admin()  { [[ -n $USERS ]] && awk -F'|' '$2=="yes"{f=1} END{exit !f}' <<<"$USERS"; }
+has_service(){ [[ " $SERVICES " == *" $1 "* ]]; }
+
+effective_dm() {
+  if [[ $DM != auto ]]; then echo "$DM"; return; fi
+  case $DESKTOP in
+    plasma|lxqt) echo sddm ;;
+    gnome|gnome-light) echo gdm ;;
+    none|sway) echo none ;;
+    *) echo lightdm ;;
+  esac
+}
+
+stage3_name() {
+  local n=amd64
+  if [[ $DESKTOP != none ]]; then n+=-desktop
+  elif [[ $FLAVOR != standard ]]; then n+=-$FLAVOR; fi
+  echo "stage3-$n-$INIT"
+}
+
+profile_name() {
+  local p=default/linux/amd64/23.0
+  case $DESKTOP in
+    none) case $FLAVOR in
+            hardened) p+=/hardened ;; nomultilib) p+=/no-multilib ;;
+          esac ;;
+    plasma) p+=/desktop/plasma ;;
+    gnome|gnome-light) p+=/desktop/gnome ;;
+    *) p+=/desktop ;;
+  esac
+  [[ $INIT == systemd ]] && p+=/systemd
+  echo "$p"
+}
+
+binhost_dir() {
+  if [[ $FLAVOR == hardened && $DESKTOP == none ]]; then echo x86-64_hardened
+  else echo "$BINHOST_ARCH"; fi
+}
+
+part_path() { if [[ $1 =~ [0-9]$ ]]; then echo "${1}p$2"; else echo "$1$2"; fi; }
+
+# Where the EFI system partition is mounted in the new system. systemd-boot
+# can only read kernels from the ESP, and GRUB cannot read an encrypted root.
+esp_mount() {
+  if [[ $DISK_MODE == manual && $BOOTLOADER == grub ]] && [[ -n $M_BOOT || $LUKS == no ]]
+  then echo /efi; else echo /boot; fi
+}
+
+############################## dialog wrappers ##############################
+
+REPLY=""
+D() { # run dialog; the answer lands in REPLY
+  local rc
+  REPLY=$(dialog --backtitle "Gentoo installer $VERSION    $(is_uefi && echo UEFI || echo BIOS) boot" \
+    --colors --cr-wrap "$@" 3>&1 1>&2 2>&3 3>&-); rc=$?
+  return $rc
+}
+notice()  { D --title "$1" --msgbox "$2" 0 0; }
+confirm() { D --title "$1" --yesno "$2" 0 0; }
+ask()     { D --title "$1" --inputbox "$2" 0 72 -- "$3"; }  # title text default
+choose() { # choose VAR title text tag desc [tag desc...]
+  local var=$1 t=$2 x=$3; shift 3
+  D --title "$t" --default-item "${!var}" --menu "$x" 0 0 0 "$@" || return 1
+  printf -v "$var" '%s' "$REPLY"
+}
+toggle() { # toggle VAR title question
+  if [[ ${!1} == yes ]]; then D --title "$2" --yesno "$3" 0 0
+  else D --title "$2" --defaultno --yesno "$3" 0 0; fi
+  case $? in 0) printf -v "$1" yes ;; 1) printf -v "$1" no ;; *) return 1 ;; esac
+}
+ask_num() { # ask_num VAR title text min max
+  while ask "$2" "$3" "${!1}"; do
+    if [[ $REPLY =~ ^[1-9][0-9]{0,6}$ ]] && (( REPLY >= $4 && REPLY <= $5 )); then
+      printf -v "$1" '%s' "$REPLY"; return 0
+    fi
+    notice "Invalid" "Enter a whole number from $4 to $5."
+  done
+  return 1
+}
+ask_secret() { # prompt twice; the answer lands in REPLY
+  local a
+  while :; do
+    D --title "$1" --insecure --passwordbox "$2" 0 60 || return 1
+    a=$REPLY
+    [[ -n $a ]] || { notice "$1" "It cannot be empty."; continue; }
+    D --title "$1" --insecure --passwordbox "Type it again:" 0 60 || return 1
+    [[ $a == "$REPLY" ]] && return 0
+    notice "$1" "The two entries do not match."
+  done
+}
+hash_pw() { printf '%s\n' "$1" | openssl passwd -6 -stdin; }
+
+############################## menus ##############################
+
+menu_locale() {
+  local items=() r z
+  while :; do
+    D --title "Language, keyboard and time" --cancel-label Back --default-item "${pos:-}" --menu "" 0 0 0 \
+      keymap   "Console keymap:   $KEYMAP" \
+      xkb      "Desktop keyboard: $XKB_LAYOUT" \
+      locales  "Locales:          $LOCALES" \
+      lang     "System language:  $LANG_DEFAULT" \
+      timezone "Time zone:        $TIMEZONE" \
+      clock    "Hardware clock:   $HWCLOCK" || return
+    pos=$REPLY
+    case $pos in
+      keymap)
+        mapfile -t items < <(find /usr/share/keymaps /usr/share/kbd/keymaps -name '*.map.gz' \
+          -not -path '*/include/*' 2>/dev/null | sed 's|.*/||; s|\.map\.gz$||' | sort -u | sed 's/$/\n-/')
+        if (( ${#items[@]} )); then choose KEYMAP "Console keymap" "Type a letter to jump." "${items[@]}"
+        else ask "Console keymap" "Keymap name, for example us, uk, de, ro:" "$KEYMAP" && KEYMAP=${REPLY:-us}; fi
+        loadkeys "$KEYMAP" >/dev/null 2>&1 || true ;;
+      xkb) ask "Desktop keyboard" "XKB layout for graphical sessions (us, gb, de, ro, or several: us,ro):" "$XKB_LAYOUT" \
+             && [[ $REPLY =~ ^[a-z,]+$ ]] && XKB_LAYOUT=$REPLY ;;
+      locales)
+        ask "Locales" "UTF-8 locales to generate, separated by spaces\n(for example: en_US.UTF-8 ro_RO.UTF-8):" "$LOCALES" || continue
+        [[ $REPLY =~ ^([a-z]{2,3}_[A-Z]{2}\.UTF-8( +|$))+$ ]] || { notice "Locales" "Use the form en_US.UTF-8."; continue; }
+        LOCALES=$REPLY
+        [[ " $LOCALES " == *" $LANG_DEFAULT "* ]] || LANG_DEFAULT=${LOCALES%% *} ;;
+      lang) items=(C.UTF-8 "no translation"); for r in $LOCALES; do items+=("$r" "-"); done
+        choose LANG_DEFAULT "System language" "" "${items[@]}" ;;
+      timezone)
+        items=(UTC "-"); for r in Africa America Antarctica Asia Atlantic Australia Europe Indian Pacific; do items+=("$r" "-"); done
+        r=${TIMEZONE%%/*}; choose r "Time zone" "Region" "${items[@]}" || continue
+        [[ $r == UTC ]] && { TIMEZONE=UTC; continue; }
+        mapfile -t items < <(cd "/usr/share/zoneinfo/$r" 2>/dev/null && find . -type f | sed 's|^\./||' | sort | sed 's/$/\n-/')
+        if (( ${#items[@]} )); then z=${TIMEZONE#*/}; choose z "Time zone" "$r" "${items[@]}" && TIMEZONE=$r/$z
+        else ask "Time zone" "Full name:" "$r/" && TIMEZONE=$REPLY; fi ;;
+      clock) choose HWCLOCK "Hardware clock" "Pick local time only when dual-booting with Windows." UTC "Recommended" local "Local time" ;;
+    esac
+  done
+}
+
+menu_mirror() {
+  local xml items=() url country c
+  D --title "Mirror" --menu "Current: $MIRROR" 0 0 0 \
+    cdn    "distfiles.gentoo.org (worldwide CDN, recommended)" \
+    list   "Pick from the official mirror list" \
+    custom "Type an address" || return
+  case $REPLY in
+    cdn) MIRROR=https://distfiles.gentoo.org ;;
+    custom) ask "Mirror" "Base address (contains releases/ and distfiles/):" "$MIRROR" || return
+      [[ $REPLY =~ ^https?://[^[:space:]\"\']+$ ]] && MIRROR=${REPLY%/} || notice "Mirror" "That is not an http(s) address." ;;
+    list)
+      D --infobox "Downloading the mirror list..." 0 0
+      xml=$(wget -qO- --timeout=15 --tries=1 https://api.gentoo.org/mirrors/distfiles.xml) || true
+      # One "country|url" line for each complete https mirror.
+      xml=$(awk '/<mirrorgroup /{match($0,/countryname="[^"]*"/); c=substr($0,RSTART+13,RLENGTH-14)}
+        /<uri / && /protocol="https"/ && !/partial="y"/{u=$0; sub(/^[^>]*>/,"",u); sub(/<.*/,"",u); print c "|" u}' <<<"$xml" | sort -u)
+      [[ -n $xml ]] || { notice "Mirror" "Could not download the mirror list."; return; }
+      while IFS= read -r c; do items+=("$c" "-"); done < <(cut -d'|' -f1 <<<"$xml" | uniq)
+      country=""; choose country "Mirror" "Country" "${items[@]}" || return
+      items=(); while IFS= read -r c; do items+=("$c" "-"); done < <(awk -F'|' -v c="$country" '$1==c{print $2}' <<<"$xml")
+      url=""; choose url "Mirror" "$country" "${items[@]}" && MIRROR=${url%/} ;;
+  esac
+}
+
+# A disk is in use when any part of it is mounted or used as swap.
+disk_busy() { lsblk -nro MOUNTPOINTS "$1" 2>/dev/null | sed 's/\\x0a/\n/g' | grep -v "^$TARGET" | grep -q .; }
+
+pick_disk() { # pick_disk VAR title
+  local items=() name size model note
+  while read -r name size model; do
+    [[ $name == /dev/zram* || $name == /dev/fd* || $name == /dev/sr* ]] && continue
+    [[ $name == /dev/loop* && -z ${GI_ALLOW_LOOP:-} ]] && continue
+    note=""; disk_busy "$name" && note=" [in use]"
+    items+=("$name" "$size  ${model:-unknown model}$note")
+  done < <(lsblk -dpno NAME,SIZE,MODEL)
+  (( ${#items[@]} )) || { notice "$2" "No disks were found."; return 1; }
+  choose "$1" "$2" "" "${items[@]}"
+}
+
+pick_part() { # pick_part VAR title optional?
+  local items=() name size fs label type
+  [[ $3 == optional ]] && items=("-" "none")
+  while IFS='|' read -r name size type fs label; do
+    [[ $type == part || $type == lvm || $type == raid* ]] || continue
+    items+=("$name" "$size  ${fs:-unformatted}  $label")
+  done < <(lsblk -pPno NAME,SIZE,TYPE,FSTYPE,PARTLABEL | sed -E 's/[A-Z]+="([^"]*)" ?/\1|/g')
+  (( ${#items[@]} )) || { notice "$2" "No partitions were found. Create some first."; return 1; }
+  choose "$1" "$2" "" "${items[@]}" || return 1
+  [[ ${!1} == - ]] && printf -v "$1" ''
+  return 0
+}
+
+menu_disk() {
+  local items d
+  while :; do
+    items=(mode "Layout:       $([[ $DISK_MODE == wipe ]] && echo 'erase a whole disk' || echo 'use existing partitions')")
+    if [[ $DISK_MODE == wipe ]]; then
+      items+=(disk "Disk:         ${DISK:-not set}"
+              boot "Boot part.:   $ESP_MIB MiB"
+              home "Separate /home: $SEPARATE_HOME$([[ $SEPARATE_HOME == yes && $ROOT_FS != btrfs ]] && echo " (root $ROOT_GIB GiB)")")
+    else
+      items+=(partition "Open cfdisk to edit partitions"
+              esp   "EFI system:   ${M_ESP:-not set}$([[ -n $M_ESP ]] && echo " (format: $M_ESP_FORMAT)")"
+              mboot "/boot:        ${M_BOOT:-none}"
+              root  "/ (formatted): ${M_ROOT:-not set}"
+              mhome "/home:        ${M_HOME:-none}$([[ -n $M_HOME ]] && echo " (format: $M_HOME_FORMAT)")"
+              mswap "Swap:         ${M_SWAP:-none}")
+      is_uefi || items+=(grubdisk "GRUB disk:    ${M_GRUB_DISK:-not set}")
+    fi
+    items+=(fs "Filesystem:   $ROOT_FS")
+    [[ $ROOT_FS == btrfs ]] && items+=(compress "Compression:  $BTRFS_COMPRESS")
+    items+=(luks "Encryption:   $LUKS$([[ $LUKS == yes && -z $LUKS_PASS ]] && echo ' (no passphrase yet)')"
+            swap "Swap space:   $SWAP$([[ $SWAP != none ]] && echo ", $SWAP_GIB GiB")"
+            trim "SSD TRIM:     $TRIM")
+    D --title "Disk" --cancel-label Back --default-item "${pos:-}" --menu "Nothing is written until you confirm the installation." 0 0 0 "${items[@]}" || return
+    pos=$REPLY
+    case $pos in
+      mode) choose DISK_MODE "Layout" "" wipe "Erase a whole disk and partition it automatically" \
+              manual "Use partitions that exist (dual boot, custom layouts)" ;;
+      disk) pick_disk DISK "Disk to ERASE" ;;
+      boot) ask_num ESP_MIB "Boot partition" "Size in MiB. Kernels live here, so 1024 is a good size:" 300 8192 ;;
+      home) toggle SEPARATE_HOME "Separate /home" "Put /home on its own partition?\n\n(btrfs always gets a separate @home subvolume.)" \
+              && [[ $SEPARATE_HOME == yes && $ROOT_FS != btrfs ]] && ask_num ROOT_GIB "Root size" "Size of / in GiB; /home gets the rest:" 15 100000 ;;
+      partition) d=""; pick_disk d "Disk to edit" && { clear; cfdisk "$d"; udevadm settle; } ;;
+      esp) pick_part M_ESP "EFI system partition" optional && [[ -n $M_ESP ]] \
+              && toggle M_ESP_FORMAT "EFI system partition" "Format $M_ESP?\n\nChoose No if another system boots from it." ;;
+      mboot) pick_part M_BOOT "/boot partition (will be formatted)" optional ;;
+      root) pick_part M_ROOT "Root partition (will be formatted)" required ;;
+      mhome) pick_part M_HOME "/home partition" optional && [[ -n $M_HOME ]] \
+              && toggle M_HOME_FORMAT "/home" "Format $M_HOME? This erases the files on it." ;;
+      mswap) pick_part M_SWAP "Swap partition (will be formatted)" optional && [[ -n $M_SWAP ]] && SWAP=partition ;;
+      grubdisk) pick_disk M_GRUB_DISK "Disk to install GRUB on" ;;
+      fs) choose ROOT_FS "Filesystem" "" ext4 "Simple and dependable" btrfs "Snapshots, compression, subvolumes" \
+            xfs "Fast with large files" f2fs "Made for flash storage" ;;
+      compress) choose BTRFS_COMPRESS "btrfs compression" "" zstd "Good balance" lzo "Fastest" zlib "Smallest, slow" none "Off" ;;
+      luks) toggle LUKS "Encryption" "Encrypt the root filesystem with LUKS2?\n\n/boot stays unencrypted. You type the passphrase at every boot." || continue
+            LUKS_PASS=""
+            if [[ $LUKS == yes ]]; then
+              ask_secret "Encryption" "Passphrase:" && LUKS_PASS=$REPLY
+              [[ $SWAP == partition ]] && { SWAP="file"; notice "Swap" "Swap was changed to a swap file so that it is encrypted too."; }
+            fi ;;
+      swap) choose SWAP "Swap" "" file "Swap file on the root filesystem" partition "Swap partition" \
+              zram "Compressed swap in RAM" none "No swap" || continue
+            [[ $SWAP != none ]] && ask_num SWAP_GIB "Swap size" "Size in GiB:" 1 512 ;;
+      trim) toggle TRIM "SSD TRIM" "Run TRIM every week?\n\nWith encryption, this reveals which blocks are unused." ;;
+    esac
+  done
+}
+
+menu_base() {
+  while :; do
+    D --title "Base system" --cancel-label Back --default-item "${pos:-}" --menu "Stage 3: $(stage3_name)\nProfile: $(profile_name)" 0 0 0 \
+      init   "Init system:  $INIT" \
+      flavor "Flavor:       $FLAVOR" || return
+    pos=$REPLY
+    case $pos in
+      init) choose INIT "Init system" "" openrc "Gentoo's traditional init" systemd "systemd" ;;
+      flavor) choose FLAVOR "Flavor" "A desktop needs the standard flavor." standard "Regular 64-bit with 32-bit support" \
+        hardened "Extra toolchain hardening" nomultilib "Pure 64-bit, no 32-bit programs (no Steam or Wine32)" ;;
+    esac
+  done
+}
+
+menu_packages() {
+  local items
+  while :; do
+    items=(mode "Packages:      $([[ $PKG_MODE == binary ]] && echo 'binary when available' || echo 'compile everything')")
+    [[ $PKG_MODE == binary ]] && items+=(
+      arch   "Binary target: $(binhost_dir)"
+      force  "Always compile: ${FORCE_SOURCE:-nothing}")
+    items+=(
+      world    "Update @world: $UPDATE_WORLD"
+      keywords "Branch:        $KEYWORDS"
+      license  "Licenses:      $LICENSE"
+      march    "CPU target:    -march=$MARCH"
+      opt      "Optimization:  $OPT_LEVEL"
+      cflags   "Extra CFLAGS:  ${EXTRA_CFLAGS:-none}"
+      lto      "LTO:           $LTO"
+      jobs     "Parallel jobs: $JOBS"
+      use      "USE flags:     ${USE_FLAGS:-profile defaults}"
+      video    "Graphics:      ${VIDEO_CARDS:-none}")
+    D --title "Packages and compiling" --cancel-label Back --default-item "${pos:-}" --menu "" 0 0 0 "${items[@]}" || return
+    pos=$REPLY
+    case $pos in
+      mode) choose PKG_MODE "Packages" "" \
+              binary "Use Gentoo's signed binary packages, compile only what is missing (fast)" \
+              source "Compile everything from source (many hours with a desktop)" ;;
+      arch) choose BINHOST_ARCH "Binary target" "This CPU $(supports_v3 && echo supports || echo 'does NOT support') x86-64-v3." \
+              x86-64 "Works on every 64-bit PC" x86-64-v3 "Faster; needs AVX2 (about 2013 and newer)" ;;
+      force) ask "Always compile" "Packages to build from source even though a binary exists\n(for example: sys-devel/gcc www-client/firefox):" "$FORCE_SOURCE" || continue
+             valid_atoms "$REPLY" && FORCE_SOURCE=$REPLY || notice "Invalid" "Use category/name, separated by spaces." ;;
+      world) toggle UPDATE_WORLD "Update @world" "Bring the base system up to date for the chosen profile and USE flags during installation?\n\nRecommended. It takes a long time when compiling." ;;
+      keywords) choose KEYWORDS "Branch" "" stable "amd64: tested packages (recommended)" testing "~amd64: newest packages; most have no binary version" ;;
+      license) choose LICENSE "Accepted licenses" "" free "Free software only (no firmware, no NVIDIA driver)" \
+              redistributable "Free software plus firmware and drivers" all "Everything, including EULAs" ;;
+      march) choose MARCH "CPU target" "Used for packages compiled on this machine." native "This exact CPU (recommended)" \
+              x86-64 "Any 64-bit PC" x86-64-v2 "About 2009 and newer" x86-64-v3 "About 2013 and newer (AVX2)" x86-64-v4 "AVX-512" ;;
+      opt) choose OPT_LEVEL "Optimization" "" -O2 "Recommended" -O3 "Bigger, sometimes faster" -Os "Smaller" ;;
+      cflags) ask "Extra CFLAGS" "Extra compiler flags. Leave empty unless you know you need them:" "$EXTRA_CFLAGS" \
+              && [[ $REPLY != *[\"\$\`\\]* ]] && EXTRA_CFLAGS=$REPLY ;;
+      lto) toggle LTO "Link-time optimization" "Enable LTO?\n\nSlower builds that need more memory, and a few packages break." ;;
+      jobs) ask_num JOBS "Parallel jobs" "MAKEOPTS -j value. Plan about 2 GiB of RAM for each job:" 1 1024 ;;
+      use) ask "USE flags" "Global USE flags, for example: bluetooth -cups vulkan" "$USE_FLAGS" || continue
+           [[ $REPLY =~ ^[A-Za-z0-9_+@\ -]*$ ]] && USE_FLAGS=$REPLY || notice "Invalid" "That contains characters USE flags cannot have." ;;
+      video) menu_video ;;
+    esac
+  done
+}
+
+valid_atoms() { local a; for a in $1; do [[ $a =~ ^[A-Za-z0-9+_.-]+/[A-Za-z0-9+_.-]+(:[A-Za-z0-9._/-]+)?$ ]] || return 1; done; }
+
+on() { [[ " $1 " == *" $2 "* ]] && echo on || echo off; }
+
+menu_video() {
+  local v="$VIDEO_CARDS"
+  D --title "Graphics" --separate-output --checklist "Detected: $(detect_video)\nSpace toggles an entry." 0 0 0 \
+    intel    "Intel" "$(on "$v" intel)" \
+    amdgpu   "AMD (GCN and newer)" "$(on "$v" amdgpu)" \
+    radeonsi "AMD OpenGL driver (goes with amdgpu)" "$(on "$v" radeonsi)" \
+    radeon   "Old ATI/AMD kernel driver" "$(on "$v" radeon)" \
+    r600     "Old ATI/AMD OpenGL driver" "$(on "$v" r600)" \
+    nouveau  "NVIDIA, open source" "$(on "$v" nouveau)" \
+    nvk      "NVIDIA, open source Vulkan (Turing and newer)" "$(on "$v" nvk)" \
+    nvidia   "NVIDIA, proprietary driver" "$(on "$v" nvidia)" \
+    virgl    "QEMU/KVM virtio" "$(on "$v" virgl)" \
+    qxl      "QEMU QXL" "$(on "$v" qxl)" \
+    vmware   "VMware / VirtualBox" "$(on "$v" vmware)" || return
+  v=${REPLY//$'\n'/ }
+  if [[ " $v " == *" nvidia "* && " $v " == *" nouveau "* ]]; then
+    notice "Graphics" "The nvidia and nouveau drivers exclude each other. nouveau was removed."
+    v=" $v "; v=${v/ nouveau / }; v=${v/ nvk / }; v=$(xargs <<<"$v")
+  fi
+  VIDEO_CARDS=$v
+}
+
+kernel_label() {
+  case $KERNEL in
+    dist-bin) echo "prebuilt (gentoo-kernel-bin)" ;;
+    dist-src) echo "Gentoo config, compiled here (gentoo-kernel)" ;;
+    sources)  echo "own config, compiled here (gentoo-sources)" ;;
+  esac
+}
+
+menu_kernel() {
+  local items
+  while :; do
+    items=(kernel "Kernel:     $(kernel_label)")
+    [[ $KERNEL == sources ]] && items+=(
+      base "Config:     $KCONFIG_BASE$([[ $KCONFIG_BASE == file ]] && echo " ($KCONFIG_FILE)")"
+      menu "menuconfig: $KCONFIG_MENU")
+    items+=(firmware "Firmware:   $FIRMWARE"
+            microcode "Intel microcode: $MICROCODE"
+            cmdline "Kernel options: ${CMDLINE_EXTRA:-none}")
+    D --title "Kernel" --cancel-label Back --default-item "${pos:-}" --menu "" 0 0 0 "${items[@]}" || return
+    pos=$REPLY
+    case $pos in
+      kernel) choose KERNEL "Kernel" "" \
+          dist-bin "Prebuilt binary kernel (gentoo-kernel-bin): fastest, works everywhere" \
+          dist-src "Compile Gentoo's kernel with its standard config (gentoo-kernel)" \
+          sources  "Compile gentoo-sources with your own config" ;;
+      base) choose KCONFIG_BASE "Starting config" "" \
+              live "Config of the running live kernel (supports most hardware)" \
+              defconfig "Kernel defaults plus what this install needs to boot" \
+              file "A .config file of yours" || continue
+            [[ $KCONFIG_BASE == file ]] && ask "Config file" "Path on the live system:" "$KCONFIG_FILE" && KCONFIG_FILE=$REPLY ;;
+      menu) toggle KCONFIG_MENU "menuconfig" "Stop and open menuconfig before compiling?" ;;
+      firmware) toggle FIRMWARE "Firmware" "Install linux-firmware?\n\nMost Wi-Fi cards and AMD/NVIDIA graphics need it. It also contains AMD CPU microcode." ;;
+      microcode) toggle MICROCODE "Microcode" "Install Intel CPU microcode updates?" ;;
+      cmdline) ask "Kernel options" "Extra kernel command line options:" "$CMDLINE_EXTRA" \
+              && [[ $REPLY != *[\"\'\$\`\\]* ]] && CMDLINE_EXTRA=$REPLY ;;
+    esac
+  done
+}
+
+menu_boot() {
+  local items
+  while :; do
+    items=(loader "Bootloader: $BOOTLOADER")
+    [[ $BOOTLOADER == grub ]] && items+=(osprober "Detect other systems: $OS_PROBER")
+    [[ $BOOTLOADER == grub ]] && is_uefi && items+=(removable "Fallback boot entry: $GRUB_REMOVABLE")
+    [[ $BOOTLOADER != none ]] && items+=(timeout "Menu timeout: $BOOT_TIMEOUT s")
+    D --title "Bootloader" --cancel-label Back --default-item "${pos:-}" --menu "" 0 0 0 "${items[@]}" || return
+    pos=$REPLY
+    case $pos in
+      loader) items=(grub "GRUB: works on UEFI and BIOS")
+        is_uefi && [[ $(uefi_bits) == 64 ]] && items+=(systemd-boot "systemd-boot: small, UEFI only, works with OpenRC too")
+        items+=(none "Do not install one (the system will not boot by itself)")
+        choose BOOTLOADER "Bootloader" "" "${items[@]}" ;;
+      osprober) toggle OS_PROBER "Other systems" "Look for Windows and other Linux systems and add them to the GRUB menu?" ;;
+      removable) toggle GRUB_REMOVABLE "Fallback boot entry" "Also install GRUB as \\EFI\\BOOT\\BOOTX64.EFI?\n\nHelps on firmware that forgets boot entries. Replaces an existing fallback loader." ;;
+      timeout) ask_num BOOT_TIMEOUT "Menu timeout" "Seconds:" 1 600 ;;
+    esac
+  done
+}
+
+menu_hostname() {
+  while ask "Hostname" "Name of this computer:" "$HOSTNAME_NEW"; do
+    [[ $REPLY =~ ^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$ ]] && { HOSTNAME_NEW=$REPLY; return; }
+    notice "Hostname" "Use letters, digits and hyphens (63 at most, no hyphen at either end)."
+  done
+}
+
+menu_root() {
+  D --title "Root account" --menu "" 0 0 0 set "Set the root password" lock "Lock root (needs an administrator user)" || return
+  case $REPLY in
+    set) ask_secret "Root password" "New root password:" && ROOT_HASH=$(hash_pw "$REPLY") ;;
+    lock) ROOT_HASH="" ;;
+  esac
+}
+
+# USERS holds one "name|admin|shell|full name" line per user.
+delete_user() {
+  USERS=$(awk -F'|' -v u="$1" '$1!=u' <<<"$USERS"); USER_HASHES=$(awk -F'|' -v u="$1" '$1!=u' <<<"$USER_HASHES")
+}
+edit_user() { # edit_user [existing-name]
+  local old=${1:-} name rec admin=yes shell=bash full="" hash=""
+  name=$old
+  if [[ -n $old ]]; then
+    rec=$(awk -F'|' -v u="$old" '$1==u' <<<"$USERS")
+    admin=$(user_field "$rec" 2); shell=$(user_field "$rec" 3); full=$(user_field "$rec" 4); hash=$(user_hash "$old")
+  else
+    while :; do
+      ask "New user" "Login name:" "$name" || return
+      name=$REPLY
+      [[ $name =~ ^[a-z_][a-z0-9_-]{0,30}$ && $name != root ]] || { notice "New user" "Use lowercase letters, digits, _ and -, starting with a letter."; continue; }
+      user_names | grep -qx -- "$name" && { notice "New user" "$name already exists."; continue; }
+      break
+    done
+    ask "New user" "Full name (optional):" "" || return
+    full=${REPLY//[|:,]/}
+  fi
+  toggle admin "$name" "Make $name an administrator (wheel group, may use $PRIV_TOOL)?" || return
+  choose shell "$name" "Login shell" bash "-" zsh "-" fish "-" || return
+  if [[ -z $hash ]] || confirm "$name" "Change the password?"; then
+    ask_secret "$name" "Password for $name:" || return
+    hash=$(hash_pw "$REPLY")
+  fi
+  [[ -n $old ]] && delete_user "$old"
+  USERS+="${USERS:+$'\n'}$name|$admin|$shell|$full"
+  USER_HASHES+="${USER_HASHES:+$'\n'}$name|$hash"
+}
+
+menu_users() {
+  local items n u
+  while :; do
+    items=()
+    while IFS= read -r n; do [[ -n $n ]] && items+=("$n" "$([[ -n $(user_hash "$n") ]] && echo user || echo 'user, NO PASSWORD SET')"); done < <(user_names)
+    items+=("+" "Add a user" "%" "Administrator tool: $PRIV_TOOL")
+    D --title "Users" --cancel-label Back --default-item "${pos:-}" --menu "" 0 0 0 "${items[@]}" || return
+    pos=$REPLY
+    case $pos in
+      +) edit_user ;;
+      %) choose PRIV_TOOL "Administrator tool" "" sudo "sudo" doas "doas: smaller, simpler" none "Neither (use su)" ;;
+      *) u=$REPLY
+         D --title "$u" --menu "" 0 0 0 edit "Edit" delete "Delete" || continue
+         if [[ $REPLY == edit ]]; then edit_user "$u"; else delete_user "$u"; fi ;;
+    esac
+  done
+}
+
+menu_network() {
+  local items=(networkmanager "NetworkManager: Wi-Fi and wired, best for desktops"
+    dhcpcd "dhcpcd: wired only, small"
+    iwd "iwd + dhcpcd: light Wi-Fi and wired")
+  [[ $INIT == systemd ]] && items+=(networkd "systemd-networkd + resolved: wired")
+  items+=(none "None")
+  choose NETWORK "Network" "" "${items[@]}"
+}
+
+menu_desktop() {
+  while :; do
+    D --title "Desktop" --cancel-label Back --default-item "${pos:-}" --menu "" 0 0 0 \
+      desktop "Desktop:       $DESKTOP" \
+      dm      "Login screen:  $DM$([[ $DM == auto ]] && echo " ($(effective_dm))")" \
+      audio   "Audio:         $AUDIO" || return
+    pos=$REPLY
+    case $pos in
+      desktop) choose DESKTOP "Desktop" "" none "Text console only (server or minimal)" \
+          plasma "KDE Plasma" gnome "GNOME" gnome-light "GNOME without most applications" xfce "Xfce" cinnamon "Cinnamon" \
+          mate "MATE" lxqt "LXQt" i3 "i3 tiling window manager (X11)" sway "Sway tiling compositor (Wayland)" ;;
+      dm) choose DM "Login screen" "" auto "Whatever suits the desktop" sddm "SDDM" gdm "GDM" lightdm "LightDM" none "None: log in on the console" ;;
+      audio) choose AUDIO "Audio" "" pipewire "PipeWire (recommended)" pulseaudio "PulseAudio daemon" none "None" ;;
+    esac
+  done
+}
+
+menu_services() {
+  D --title "Services" --separate-output --checklist "Space toggles an entry." 0 0 0 \
+    ssh       "OpenSSH server" "$(on "$SERVICES" ssh)" \
+    cron      "cronie: scheduled jobs" "$(on "$SERVICES" cron)" \
+    syslog    "sysklogd: system log (OpenRC; systemd has its own)" "$(on "$SERVICES" syslog)" \
+    ntp       "Clock synchronization" "$(on "$SERVICES" ntp)" \
+    bluetooth "Bluetooth" "$(on "$SERVICES" bluetooth)" \
+    cups      "Printing" "$(on "$SERVICES" cups)" \
+    ufw       "ufw firewall: blocks incoming, allows SSH if enabled" "$(on "$SERVICES" ufw)" \
+    tlp       "TLP: laptop battery savings" "$(on "$SERVICES" tlp)" \
+    docker    "Docker" "$(on "$SERVICES" docker)" \
+    libvirt   "libvirt + QEMU virtual machines" "$(on "$SERVICES" libvirt)" || return
+  SERVICES=${REPLY//$'\n'/ }
+}
+
+menu_extra() {
+  local known=(app-editors/vim app-editors/neovim app-editors/emacs dev-vcs/git app-misc/tmux sys-process/htop
+    sys-process/btop app-misc/fastfetch app-portage/gentoolkit app-portage/eix app-shells/bash-completion
+    sys-apps/pciutils sys-apps/usbutils sys-apps/plocate www-client/firefox-bin www-client/firefox
+    sys-apps/flatpak app-containers/podman media-fonts/noto media-fonts/noto-emoji) items=() p rest=""
+  for p in "${known[@]}"; do items+=("$p" "" "$(on "$EXTRA_PKGS" "$p")"); done
+  D --title "Extra packages" --separate-output --checklist "Space toggles an entry. You can type more on the next screen." 0 0 0 "${items[@]}" || return
+  local picked=${REPLY//$'\n'/ }
+  for p in $EXTRA_PKGS; do [[ " ${known[*]} " == *" $p "* ]] || rest+=" $p"; done
+  while ask "Extra packages" "Any other packages, as category/name separated by spaces:" "${rest# }"; do
+    valid_atoms "$REPLY" && { EXTRA_PKGS=$(xargs <<<"$picked $REPLY"); return; }
+    rest=$REPLY; notice "Invalid" "Use category/name, for example app-misc/tmux."
+  done
+}
+
+menu_save()  { ask "Save configuration" "File. Passwords are not included:" "/root/gentoo-install.conf" && [[ -n $REPLY ]] \
+               && { save_settings "$REPLY" && notice "Saved" "Start again with:\n\ngentoo-install --config $REPLY"; }; }
+menu_load()  { ask "Load configuration" "File. Only load files you trust:" "/root/gentoo-install.conf" || return
+               if [[ -r $REPLY ]]; then load_settings "$REPLY"; else notice "Load" "Cannot read $REPLY."; fi; }
+
+############################## checks ##############################
+
+problems() { # print one line per reason the installation cannot start
+  local n parts p size need
+  if [[ $DISK_MODE == wipe ]]; then
+    if [[ -z $DISK ]]; then echo "Disk: choose a disk."
+    elif [[ ! -b $DISK ]]; then echo "Disk: $DISK does not exist."
+    else
+      disk_busy "$DISK" && echo "Disk: $DISK is in use (mounted, or it is the live medium)."
+      # Space every layout needs: boot, about 12 GiB for the system, and swap.
+      size=$(( $(lsblk -bdno SIZE "$DISK") / 1073741824 )); need=$(( 12 + ESP_MIB / 1024 ))
+      [[ $SWAP == file || $SWAP == partition ]] && need=$(( need + SWAP_GIB ))
+      if [[ $SEPARATE_HOME == yes && $ROOT_FS != btrfs ]]; then
+        need=$(( ESP_MIB / 1024 + ROOT_GIB + 2 ))
+        [[ $SWAP == partition ]] && need=$(( need + SWAP_GIB ))
+      fi
+      (( size < need )) && echo "Disk: $DISK has $size GiB, but this layout needs at least $need GiB."
+    fi
+    [[ $LUKS == yes && $SEPARATE_HOME == yes && $ROOT_FS != btrfs ]] \
+      && echo "Disk: encryption with a separate /home needs btrfs (it uses a subvolume)."
+  else
+    [[ -n $M_ROOT ]] || echo "Disk: choose a root partition."
+    is_uefi && [[ -z $M_ESP ]] && echo "Disk: choose the EFI system partition."
+    is_uefi || [[ -n $M_GRUB_DISK || $BOOTLOADER != grub ]] || echo "Disk: choose the disk GRUB is installed on."
+    [[ $SWAP == partition && -z $M_SWAP ]] && echo "Disk: choose a swap partition."
+    is_uefi || [[ $LUKS == no || -n $M_BOOT ]] || echo "Disk: encryption on BIOS needs a /boot partition."
+    [[ $BOOTLOADER == systemd-boot && -n $M_BOOT ]] && echo "Disk: systemd-boot keeps kernels on the EFI partition; unset /boot."
+    [[ $LUKS == yes && -n $M_HOME ]] && echo "Disk: encryption covers only the root partition; unset /home or turn it off."
+    parts=$(printf '%s\n' "$M_ESP" "$M_BOOT" "$M_ROOT" "$M_HOME" "$M_SWAP" | grep . || true)
+    [[ -n $(sort <<<"$parts" | uniq -d) ]] && echo "Disk: the same partition is used twice."
+    for p in $parts; do
+      if [[ ! -b $p ]]; then echo "Disk: $p does not exist."
+      elif disk_busy "$p"; then echo "Disk: $p is in use."; fi
+    done
+  fi
+  [[ $LUKS == yes && -z $LUKS_PASS ]] && echo "Disk: set the encryption passphrase."
+  [[ $LUKS == yes && $SWAP == partition ]] && echo "Disk: with encryption, use a swap file or zram."
+  [[ $BOOTLOADER == systemd-boot ]] && ! is_uefi && echo "Bootloader: systemd-boot needs UEFI."
+  [[ $DESKTOP != none && $FLAVOR != standard ]] && echo "Base system: a desktop needs the standard flavor."
+  [[ $NETWORK == networkd && $INIT != systemd ]] && echo "Network: systemd-networkd needs systemd."
+  [[ $PKG_MODE == binary && $(binhost_dir) == x86-64-v3 ]] && ! supports_v3 && echo "Packages: this CPU cannot run x86-64-v3 packages."
+  [[ $LICENSE == free ]] && [[ $FIRMWARE == yes || $MICROCODE == yes || " $VIDEO_CARDS " == *" nvidia "* ]] \
+    && echo "Packages: firmware, microcode and the NVIDIA driver need more than free licenses."
+  [[ $KERNEL == sources && $KCONFIG_BASE == file && ! -r $KCONFIG_FILE ]] && echo "Kernel: cannot read the config file."
+  [[ $KERNEL == sources && $KCONFIG_BASE == live && ! -r /proc/config.gz ]] \
+    && ! ls /usr/src/linux/.config "/boot/config-$(uname -r)" >/dev/null 2>&1 && echo "Kernel: the live kernel does not expose its config; pick another start."
+  while IFS= read -r n; do
+    [[ -n $n && -z $(user_hash "$n") ]] && echo "Users: set a password for $n."
+  done < <(user_names)
+  if [[ -z $ROOT_HASH ]]; then
+    has_admin || echo "Root account: set a root password or add an administrator."
+    [[ $PRIV_TOOL == none ]] && echo "Root account: with root locked you need sudo or doas."
+  fi
+  return 0
+}
+
+summary() {
+  if [[ $DISK_MODE == wipe ]]; then
+    echo "ERASE $DISK ($(lsblk -dno SIZE,MODEL "$DISK" 2>/dev/null | xargs))"
+  else
+    echo "FORMAT $M_ROOT as /"
+    [[ -n $M_ESP ]] && echo "$([[ $M_ESP_FORMAT == yes ]] && echo FORMAT || echo keep) $M_ESP as $(esp_mount)"
+    [[ -n $M_BOOT ]] && echo "FORMAT $M_BOOT as /boot"
+    [[ -n $M_HOME ]] && echo "$([[ $M_HOME_FORMAT == yes ]] && echo FORMAT || echo keep) $M_HOME as /home"
+    [[ $SWAP == partition ]] && echo "FORMAT $M_SWAP as swap"
+  fi
+  cat <<SUM
+
+Filesystem   $ROOT_FS, encryption $LUKS, swap $SWAP$([[ $SWAP != none ]] && echo " ($SWAP_GIB GiB)")
+Stage 3      $(stage3_name)
+Profile      $(profile_name)
+Packages     $([[ $PKG_MODE == binary ]] && echo "binary ($(binhost_dir)), rest compiled" || echo "compiled from source"), $KEYWORDS branch
+Kernel       $(kernel_label)
+Bootloader   $BOOTLOADER
+Hostname     $HOSTNAME_NEW
+Network      $NETWORK
+Desktop      $DESKTOP, login screen $(effective_dm), audio $AUDIO
+Root         $([[ -n $ROOT_HASH ]] && echo "password set" || echo locked)
+Users        $(user_names | xargs)
+Services     ${SERVICES:-none}
+Extra        ${EXTRA_PKGS:-none}
+SUM
+}
+
+main_menu() {
+  local cur=Locale list n
+  while :; do
+    n=$(problems | grep -c . || true)
+    D --title "Main menu" --default-item "$cur" --cancel-label Quit --menu "Arrow keys move, Enter opens. Only Install changes the disk." 0 0 0 \
+      Locale     "$LANG_DEFAULT, keyboard $KEYMAP, $TIMEZONE" \
+      Mirror     "$MIRROR" \
+      Disk       "$([[ $DISK_MODE == wipe ]] && echo "erase ${DISK:-?}" || echo "manual, / on ${M_ROOT:-?}"), $ROOT_FS$([[ $LUKS == yes ]] && echo ', encrypted')" \
+      Base       "$FLAVOR, $INIT" \
+      Packages   "$([[ $PKG_MODE == binary ]] && echo 'binary packages' || echo 'compile from source'), -march=$MARCH, $JOBS jobs" \
+      Kernel     "$(kernel_label)" \
+      Bootloader "$BOOTLOADER" \
+      Hostname   "$HOSTNAME_NEW" \
+      Root       "$([[ -n $ROOT_HASH ]] && echo 'password set' || echo 'no password (locked)')" \
+      Users      "$([[ -n $USERS ]] && user_names | xargs || echo none)" \
+      Network    "$NETWORK" \
+      Desktop    "$DESKTOP" \
+      Services   "${SERVICES:-none}" \
+      Extra      "${EXTRA_PKGS:-no extra packages}" \
+      Save       "Save this configuration to a file" \
+      Load       "Load a configuration file" \
+      Install    "$( (( n )) && echo "$n thing(s) left to set" || echo 'Ready')" \
+      || { confirm "Quit" "Leave the installer? Nothing was changed." && { clear; exit 0; }; continue; }
+    cur=$REPLY
+    case $cur in
+      Locale) menu_locale ;; Mirror) menu_mirror ;; Disk) menu_disk ;; Base) menu_base ;;
+      Packages) menu_packages ;; Kernel) menu_kernel ;; Bootloader) menu_boot ;; Hostname) menu_hostname ;;
+      Root) menu_root ;; Users) menu_users ;; Network) menu_network ;; Desktop) menu_desktop ;;
+      Services) menu_services ;; Extra) menu_extra ;; Save) menu_save ;; Load) menu_load ;;
+      Install)
+        list=$(problems)
+        if [[ -n $list ]]; then notice "Not ready yet" "$list"; continue; fi
+        D --title "Install with these settings?" --yes-label Install --no-label Back --defaultno --yesno "$(summary)" 0 0 || continue
+        (( DRY_RUN )) && return
+        ask "Last check" "This cannot be undone. Type yes to start:" "" && [[ $REPLY == yes ]] && return ;;
+    esac
+  done
+}
+
+############################## installation: live system ##############################
+
+P_ESP="" P_BOOT="" P_ROOT="" P_HOME="" P_SWAP="" ROOT_DEV=""
+
+plan_partitions() { # decide the partition paths (also used when retrying)
+  if [[ $DISK_MODE == manual ]]; then
+    P_ESP=$M_ESP P_BOOT=$M_BOOT P_ROOT=$M_ROOT P_HOME=$M_HOME
+    [[ $SWAP == partition ]] && P_SWAP=$M_SWAP
+  else
+    local n=1
+    if is_uefi; then P_ESP=$(part_path "$DISK" $n); else n=2; P_BOOT=$(part_path "$DISK" $n); fi
+    if [[ $SWAP == partition ]]; then ((n++)); P_SWAP=$(part_path "$DISK" $n); fi
+    ((n++)); P_ROOT=$(part_path "$DISK" $n)
+    if [[ $SEPARATE_HOME == yes && $ROOT_FS != btrfs ]]; then ((n++)); P_HOME=$(part_path "$DISK" $n); fi
+  fi
+  ROOT_DEV=$P_ROOT
+  [[ $LUKS == yes ]] && ROOT_DEV=/dev/mapper/gentoo-root
+  return 0
+}
+
+close_target() {
+  (( DRY_RUN )) && return 0
+  swapoff "$TARGET/swap/swapfile" 2>/dev/null || true
+  [[ -n $P_SWAP ]] && { swapoff "$P_SWAP" 2>/dev/null || true; }
+  if mountpoint -q "$TARGET"; then umount -R "$TARGET" || umount -Rl "$TARGET"; fi
+  [[ -e /dev/mapper/gentoo-root ]] && cryptsetup close gentoo-root
+  return 0
+}
+
+i_clock() {
+  # A wrong clock breaks TLS and signature checks.
+  if have chronyd; then run timeout 30 chronyd -q 'pool pool.ntp.org iburst' || warn "Could not sync the clock; it reads $(date)."
+  elif have ntpdate; then run timeout 30 ntpdate pool.ntp.org || true; fi
+  (( DRY_RUN )) || (( $(date +%Y) >= 2026 )) || { echo "The clock says $(date). Set it with 'date'."; return 1; }
+}
+
+i_partition() {
+  close_target
+  [[ $DISK_MODE == manual ]] && { info "Using existing partitions."; return 0; }
+  local p s=()
+  while read -r p; do [[ $p != "$DISK" ]] && run wipefs -aqf "$p"; done < <(lsblk -lnpo NAME "$DISK")
+  run wipefs -aqf "$DISK"
+  run sgdisk --zap-all "$DISK"
+  if is_uefi; then s+=(-n "0:0:+${ESP_MIB}M" -t 0:ef00 -c "0:EFI system")
+  else s+=(-n 0:0:+2M -t 0:ef02 -c "0:BIOS boot" -n "0:0:+${ESP_MIB}M" -t 0:8300 -c 0:boot); fi
+  [[ -n $P_SWAP ]] && s+=(-n "0:0:+${SWAP_GIB}G" -t 0:8200 -c 0:swap)
+  if [[ -n $P_HOME ]]; then s+=(-n "0:0:+${ROOT_GIB}G" -t 0:8304 -c 0:gentoo -n 0:0:0 -t 0:8302 -c 0:home)
+  else s+=(-n 0:0:0 -t 0:8304 -c 0:gentoo); fi
+  run sgdisk "${s[@]}" "$DISK"
+  run partprobe "$DISK"
+  run udevadm settle
+  (( DRY_RUN )) && return 0
+  for _ in {1..20}; do [[ -b $P_ROOT ]] && return 0; sleep 0.5; done
+  echo "$P_ROOT did not appear."; return 1
+}
+
+mkfs_for() { # fs device label
+  case $1 in
+    ext4) run mkfs.ext4 -qF -L "$3" "$2" ;;
+    xfs)  run mkfs.xfs -qf -L "$3" "$2" ;;
+    btrfs) run mkfs.btrfs -qf -L "$3" "$2" ;;
+    f2fs) run mkfs.f2fs -qf -l "$3" "$2" ;;
+  esac
+}
+
+i_format() {
+  if [[ $LUKS == yes ]]; then
+    if (( DRY_RUN )); then info "+ cryptsetup luksFormat --type luks2 $P_ROOT; cryptsetup open $P_ROOT gentoo-root"
+    else
+      [[ -e $ROOT_DEV ]] && cryptsetup close gentoo-root
+      printf '%s' "$LUKS_PASS" | cryptsetup luksFormat --type luks2 --batch-mode --key-file=- "$P_ROOT"
+      printf '%s' "$LUKS_PASS" | cryptsetup open --key-file=- "$P_ROOT" gentoo-root
+    fi
+  fi
+  mkfs_for "$ROOT_FS" "$ROOT_DEV" gentoo
+  [[ -n $P_ESP ]] && [[ $DISK_MODE == wipe || $M_ESP_FORMAT == yes ]] && run mkfs.vfat -F 32 -n EFI "$P_ESP"
+  [[ -n $P_BOOT ]] && run mkfs.ext4 -qF -L boot "$P_BOOT"
+  [[ -n $P_HOME ]] && [[ $DISK_MODE == wipe || $M_HOME_FORMAT == yes ]] && mkfs_for "$ROOT_FS" "$P_HOME" home
+  [[ -n $P_SWAP ]] && run mkswap -L swap "$P_SWAP"
+  run udevadm settle
+}
+
+btrfs_opts() { [[ $BTRFS_COMPRESS == none ]] && echo noatime || echo "noatime,compress=$BTRFS_COMPRESS"; }
+btrfs_subvols() { printf '%s\n' "@ /" "@home /home" "@log /var/log" "@snapshots /.snapshots"; [[ $SWAP != file ]] || echo "@swap /swap"; }
+
+i_mount() {
+  local sv mp
+  # Start clean when this step is retried.
+  if (( ! DRY_RUN )); then
+    swapoff "$TARGET/swap/swapfile" 2>/dev/null || true
+    if mountpoint -q "$TARGET"; then umount -R "$TARGET"; fi
+  fi
+  run mkdir -p "$TARGET"
+  if [[ $ROOT_FS == btrfs ]]; then
+    run mount "$ROOT_DEV" "$TARGET"
+    while read -r sv mp; do [[ -d $TARGET/$sv ]] || run btrfs subvolume create "$TARGET/$sv"; done < <(btrfs_subvols)
+    run umount "$TARGET"
+    while read -r sv mp; do run mount --mkdir -o "$(btrfs_opts),subvol=$sv" "$ROOT_DEV" "$TARGET$mp"; done < <(btrfs_subvols)
+  else run mount -o noatime "$ROOT_DEV" "$TARGET"; fi
+  [[ -n $P_BOOT ]] && run mount --mkdir "$P_BOOT" "$TARGET/boot"
+  [[ -n $P_ESP ]] && run mount --mkdir -o umask=0077 "$P_ESP" "$TARGET$(esp_mount)"
+  [[ -n $P_HOME ]] && run mount --mkdir "$P_HOME" "$TARGET/home"
+  if [[ $SWAP == file ]]; then
+    run mkdir -p "$TARGET/swap"; run rm -f "$TARGET/swap/swapfile"
+    if [[ $ROOT_FS == btrfs ]]; then run btrfs filesystem mkswapfile --size "${SWAP_GIB}g" "$TARGET/swap/swapfile"
+    else
+      run dd if=/dev/zero of="$TARGET/swap/swapfile" bs=1M count=$((SWAP_GIB * 1024)) status=progress
+      run chmod 600 "$TARGET/swap/swapfile"; run mkswap "$TARGET/swap/swapfile"
+    fi
+    run swapon "$TARGET/swap/swapfile" || warn "Could not enable the swap file now."
+  elif [[ -n $P_SWAP ]] && ! grep -q "^$(readlink -f "$P_SWAP") " /proc/swaps; then run swapon "$P_SWAP" || warn "Could not enable swap now."; fi
+}
+
+import_release_keys() { # into $GNUPGHOME
+  local k=/usr/share/openpgp-keys/gentoo-release.asc
+  if [[ -r $k ]]; then gpg --batch -q --import "$k" && return 0; fi
+  info "Downloading the Gentoo release keys..."
+  wget -qO "$GNUPGHOME/keys.gpg" https://qa-reports.gentoo.org/output/service-keys.gpg && gpg --batch -q --import "$GNUPGHOME/keys.gpg" && return 0
+  # shellcheck disable=SC2086
+  gpg --batch --keyserver hkps://keys.gentoo.org --recv-keys $RELENG_FPRS
+}
+
+# Accept a signature only when it was made by one of the pinned release keys.
+gpg_verified() { # gpg arguments...
+  local st fpr
+  st=$(gpg --batch --status-fd 1 "$@" 2>/dev/null) || true
+  fpr=$(awk '$2=="VALIDSIG"{print $NF}' <<<"$st" | tail -1)
+  [[ -n $fpr && " $RELENG_FPRS " == *" $fpr "* ]]
+}
+
+i_stage3() {
+  local name base latest path file
+  name=$(stage3_name); base=$MIRROR/releases/amd64/autobuilds
+  if (( DRY_RUN )); then info "+ download, verify and unpack the newest $name from $base"; mkdir -p "$TARGET/etc/portage"; return 0; fi
+  export GNUPGHOME; GNUPGHOME=$(mktemp -d)
+  import_release_keys
+  latest=$TARGET/latest-stage3.txt
+  wget -O "$latest" "$base/latest-$name.txt"
+  gpg_verified --verify "$latest" || { echo "The stage 3 index has no valid Gentoo signature."; return 1; }
+  path=$(grep -oE "^[0-9TZ]+/$name-[0-9TZ]+\.tar\.xz" "$latest" | head -1) || true
+  [[ -n $path ]] || { echo "No stage 3 found in $base."; return 1; }
+  file=$TARGET/${path##*/}
+  wget -c -O "$file" "$base/$path"
+  wget -O "$file.asc" "$base/$path.asc"
+  info "Checking the signature..."
+  if ! gpg_verified --verify "$file.asc" "$file"; then
+    rm -f "$file" "$file.asc"; echo "BAD SIGNATURE on ${path##*/}. The file was deleted."; return 1
+  fi
+  info "Signature is good. Unpacking..."
+  tar xpf "$file" --xattrs-include='*.*' --numeric-owner -C "$TARGET"
+  rm -f "$file" "$file.asc" "$latest"
+  gpgconf --kill all 2>/dev/null || true; rm -rf "$GNUPGHOME"
+}
+
+uuid_of() { if (( DRY_RUN )); then echo "UUID-of-$(basename "$1")"; else blkid -s UUID -o value "$1"; fi; }
+
+write_make_conf() {
+  local flags="-march=$MARCH $OPT_LEVEL -pipe" use="$USE_FLAGS" feat="" opts="--quiet-build=y" p
+  [[ $LTO == yes ]] && flags+=" -flto=auto" && use+=" lto"
+  [[ -n $EXTRA_CFLAGS ]] && flags+=" $EXTRA_CFLAGS"
+  [[ $KERNEL == dist-* ]] && use+=" dist-kernel"
+  case $AUDIO in
+    pipewire) [[ $DESKTOP != none ]] && use+=" pipewire pulseaudio" ;;
+    pulseaudio) [[ $DESKTOP != none ]] && use+=" pulseaudio" ;;
+    none) use+=" -pulseaudio" ;;
+  esac
+  has_service bluetooth && use+=" bluetooth"
+  has_service cups && use+=" cups"
+  if [[ $PKG_MODE == binary ]]; then
+    feat="getbinpkg binpkg-request-signature"
+    for p in $FORCE_SOURCE; do opts+=" --usepkg-exclude=$p"; done
+  fi
+  cat <<CONF
+# Written by gentoo-install. See make.conf(5) and
+# /usr/share/portage/config/make.conf.example
+
+COMMON_FLAGS="$flags"
+CFLAGS="\${COMMON_FLAGS}"
+CXXFLAGS="\${COMMON_FLAGS}"
+FCFLAGS="\${COMMON_FLAGS}"
+FFLAGS="\${COMMON_FLAGS}"
+$([[ $LTO == yes ]] && echo "LDFLAGS=\"\${LDFLAGS} $flags\"")
+RUSTFLAGS="\${RUSTFLAGS} -C target-cpu=$MARCH"
+
+MAKEOPTS="-j$JOBS -l$JOBS"
+EMERGE_DEFAULT_OPTS="$opts"
+FEATURES="\${FEATURES} $feat"
+
+ACCEPT_KEYWORDS="$([[ $KEYWORDS == testing ]] && echo '~amd64' || echo amd64)"
+ACCEPT_LICENSE="$(case $LICENSE in free) echo '-* @FREE' ;; all) echo '*' ;; *) echo '-* @FREE @BINARY-REDISTRIBUTABLE' ;; esac)"
+USE="$(xargs <<<"$use")"
+
+GENTOO_MIRRORS="$MIRROR"
+$(is_uefi && echo "GRUB_PLATFORMS=\"efi-$(uefi_bits)\"" || echo 'GRUB_PLATFORMS="pc"')
+L10N="$(for p in $LOCALES; do p=${p%%.*}; echo "${p%%_*} ${p/_/-}"; done | xargs)"
+
+# Keep build output in English so that errors can be searched for.
+LC_MESSAGES=C.UTF-8
+CONF
+}
+
+write_package_use() {
+  local ik="dracut"
+  [[ $BOOTLOADER == grub ]] && ik+=" grub"
+  [[ $BOOTLOADER == systemd-boot ]] && ik+=" systemd systemd-boot"
+  echo "# Written by gentoo-install"
+  echo "sys-kernel/installkernel $ik"
+  if [[ $BOOTLOADER == systemd-boot ]]; then
+    [[ $INIT == systemd ]] && echo "sys-apps/systemd boot kernel-install" || echo "sys-apps/systemd-utils boot kernel-install"
+  fi
+  [[ $LUKS == yes && $INIT == systemd ]] && echo "sys-apps/systemd cryptsetup"
+  [[ $BOOTLOADER == grub && $OS_PROBER == yes ]] && echo "sys-boot/grub mount"
+  [[ $PRIV_TOOL == doas ]] && echo "app-admin/doas persist"
+  if [[ $DESKTOP != none ]]; then
+    [[ $AUDIO == pipewire ]] && echo "media-video/pipewire sound-server"
+    [[ $AUDIO == pulseaudio ]] && echo "media-video/pipewire -sound-server"
+  fi
+  [[ -n $VIDEO_CARDS ]] && echo "*/* VIDEO_CARDS: -* $VIDEO_CARDS"
+  return 0
+}
+
+write_fstab() {
+  local u sv mp
+  u=$(uuid_of "$ROOT_DEV")
+  echo "# Written by gentoo-install. See fstab(5)."
+  if [[ $ROOT_FS == btrfs ]]; then
+    while read -r sv mp; do echo "UUID=$u  $mp  btrfs  $(btrfs_opts),subvol=$sv  0 0"; done < <(btrfs_subvols)
+  else echo "UUID=$u  /  $ROOT_FS  noatime  0 1"; fi
+  [[ -n $P_BOOT ]] && echo "UUID=$(uuid_of "$P_BOOT")  /boot  ext4  noatime  0 2"
+  [[ -n $P_ESP ]] && echo "UUID=$(uuid_of "$P_ESP")  $(esp_mount)  vfat  noatime,umask=0077  0 2"
+  if [[ -n $P_HOME ]]; then
+    # A kept /home can have a different filesystem from the new root.
+    local hfs=$ROOT_FS; (( DRY_RUN )) || hfs=$(blkid -s TYPE -o value "$P_HOME")
+    echo "UUID=$(uuid_of "$P_HOME")  /home  $hfs  noatime  0 2"
+  fi
+  [[ -n $P_SWAP ]] && echo "UUID=$(uuid_of "$P_SWAP")  none  swap  sw  0 0"
+  [[ $SWAP == file ]] && echo "/swap/swapfile  none  swap  sw  0 0"
+  return 0
+}
+
+i_configure() {
+  local cmdroot cmdcommon="" dest=$TARGET$STATE_REL c
+  mkdir -p "$TARGET"/etc/portage/{package.use,binrepos.conf,env} "$TARGET"/etc/{default,kernel,dracut.conf.d}
+  write_make_conf > "$TARGET/etc/portage/make.conf"
+  write_package_use > "$TARGET/etc/portage/package.use/00-installer"
+  # Portage adds the USE, license and keyword changes it needs to the last file.
+  local d; for d in use license accept_keywords; do
+    mkdir -p "$TARGET/etc/portage/package.$d"; touch "$TARGET/etc/portage/package.$d/zz-autounmask"
+  done
+  if [[ $PKG_MODE == binary ]]; then
+    find "$TARGET/etc/portage/binrepos.conf" -type f -delete
+    printf '[gentoobinhost]\npriority = 9999\nsync-uri = %s\n' "$MIRROR/releases/amd64/binpackages/23.0/$(binhost_dir)/" \
+      > "$TARGET/etc/portage/binrepos.conf/gentoobinhost.conf"
+  fi
+  write_fstab > "$TARGET/etc/fstab"
+
+  # Kernel command line
+  [[ $LUKS == yes ]] && cmdcommon+=" rd.luks.uuid=$(uuid_of "$P_ROOT")$([[ $TRIM == yes ]] && echo ' rd.luks.allow-discards')"
+  [[ $KEYMAP != us ]] && cmdcommon+=" rd.vconsole.keymap=$KEYMAP"
+  cmdcommon=$(xargs <<<"$cmdcommon $CMDLINE_EXTRA")
+  cmdroot="root=UUID=$(uuid_of "$ROOT_DEV") rootfstype=$ROOT_FS rw"
+  [[ $ROOT_FS == btrfs ]] && cmdroot+=" rootflags=subvol=@"
+  echo "$cmdroot $cmdcommon" > "$TARGET/etc/kernel/cmdline"
+  echo gentoo > "$TARGET/etc/kernel/entry-token"
+  # A generic initramfs also boots when hardware changes, and does not depend
+  # on what dracut can detect from inside a chroot.
+  { echo 'hostonly="no"'; [[ $LUKS == yes ]] && echo 'add_dracutmodules+=" crypt dm "'; } > "$TARGET/etc/dracut.conf.d/10-installer.conf"
+
+  mkdir -p "$dest"; chmod 700 "$dest"
+  install -m 700 "$SELF" "$dest/gentoo-install"
+  save_settings "$dest/config" with-secrets
+  { printf '%s=%q\n' CMDLINE_COMMON "$cmdcommon" CH_ESP "$P_ESP" CH_ESP_MOUNT "$(esp_mount)"
+    printf 'CH_GRUB_DISK=%q\n' "$([[ $DISK_MODE == wipe ]] && echo "$DISK" || echo "$M_GRUB_DISK")"
+    printf 'CH_HOME_FS=%q\n' "$ROOT_FS"; } > "$dest/runtime"
+  if [[ $KERNEL == sources ]]; then
+    case $KCONFIG_BASE in
+      file) run cp "$KCONFIG_FILE" "$dest/kernel.config" ;;
+      live) if [[ -r /proc/config.gz ]]; then zcat /proc/config.gz > "$dest/kernel.config"
+            else for c in "/boot/config-$(uname -r)" /usr/src/linux/.config; do [[ -r $c ]] && { cp "$c" "$dest/kernel.config"; break; }; done; fi ;;
+    esac
+  fi
+  (( DRY_RUN )) || cp --remove-destination --dereference /etc/resolv.conf "$TARGET/etc/resolv.conf"
+}
+
+i_bind() {
+  local d
+  mountpoint -q "$TARGET/proc" || run mount --types proc /proc "$TARGET/proc"
+  for d in sys dev run; do
+    mountpoint -q "$TARGET/$d" && continue
+    run mount --rbind "/$d" "$TARGET/$d"; run mount --make-rslave "$TARGET/$d"
+  done
+}
+
+install_all() {
+  local rc
+  plan_partitions
+  step "Synchronizing the clock" i_clock
+  step "Partitioning" i_partition
+  step "Creating filesystems" i_format
+  step "Mounting filesystems" i_mount
+  step "Installing the stage 3" i_stage3
+  step "Writing configuration" i_configure
+  step "Preparing the chroot" i_bind
+  if (( DRY_RUN )); then
+    msg "Dry run: generated files"
+    for f in etc/portage/make.conf etc/portage/package.use/00-installer etc/portage/binrepos.conf/gentoobinhost.conf etc/fstab etc/kernel/cmdline; do
+      [[ -f $TARGET/$f ]] && { printf '\n--- /%s\n' "$f"; cat "$TARGET/$f"; }
+    done
+    printf '\n--- /%s\n(password hashes hidden)\n' "${STATE_REL#/}/config"
+    return 0
+  fi
+  env -i HOME=/root TERM="${TERM:-linux}" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    ${https_proxy:+https_proxy="$https_proxy"} ${http_proxy:+http_proxy="$http_proxy"} \
+    chroot "$TARGET" /bin/bash --login "$STATE_REL/gentoo-install" --chroot-stage
+  rc=$?
+  (( rc == 0 )) || {
+    warn "The installation stopped. The new system is still mounted on $TARGET."
+    warn "To continue where it stopped:  chroot $TARGET $STATE_REL/gentoo-install --chroot-stage"
+    return 1
+  }
+}
+
+############################## installation: inside the new system ##############################
+
+EM=(emerge --verbose=n --autounmask=y --autounmask-continue=y --autounmask-keep-masks=y --backtrack=50)
+pkg() { "${EM[@]}" --noreplace "$@"; }
+
+svc() { # svc openrc-service systemd-unit [runlevel]; "-" skips
+  if [[ $INIT == systemd ]]; then
+    [[ $2 == - ]] || systemctl enable "$2"
+  else
+    [[ $1 == - ]] || rc-update add "$1" "${3:-default}"
+  fi
+}
+
+c_sync() {
+  emerge-webrsync
+  if [[ $PKG_MODE == binary ]]; then getuto; fi
+  eselect news read --quiet all >/dev/null 2>&1 || true
+}
+
+c_profile() { eselect profile set "$(profile_name)"; eselect profile show; }
+
+c_locale() {
+  local l
+  ln -sfn "../usr/share/zoneinfo/$TIMEZONE" /etc/localtime
+  echo "$TIMEZONE" > /etc/timezone
+  : > /etc/locale.gen
+  for l in $LOCALES; do echo "$l UTF-8" >> /etc/locale.gen; done
+  locale-gen
+  echo "LANG=$LANG_DEFAULT" > /etc/locale.conf
+  [[ $INIT == openrc ]] && printf 'LANG="%s"\nLC_COLLATE="C.UTF-8"\n' "$LANG_DEFAULT" > /etc/env.d/02locale
+  # Read by systemd, and by dracut on either init system.
+  echo "KEYMAP=$KEYMAP" > /etc/vconsole.conf
+  if [[ $INIT == openrc ]]; then
+    sed -i "s/^keymap=.*/keymap=\"$KEYMAP\"/" /etc/conf.d/keymaps
+    sed -i "s/^clock=.*/clock=\"$HWCLOCK\"/" /etc/conf.d/hwclock
+  elif [[ $HWCLOCK == local ]]; then printf '0.0 0 0.0\n0\nLOCAL\n' > /etc/adjtime; fi
+  env-update
+}
+
+c_hostname() {
+  echo "$HOSTNAME_NEW" > /etc/hostname
+  [[ $INIT == openrc ]] && echo "hostname=\"$HOSTNAME_NEW\"" > /etc/conf.d/hostname
+  printf '127.0.0.1\tlocalhost\n::1\t\tlocalhost\n127.0.1.1\t%s\n' "$HOSTNAME_NEW" > /etc/hosts
+}
+
+c_cpuflags() {
+  "${EM[@]}" --oneshot app-portage/cpuid2cpuflags
+  echo "*/* $(cpuid2cpuflags)" > /etc/portage/package.use/00-cpu-flags
+}
+
+c_world() { "${EM[@]}" --update --deep --newuse --keep-going @world; }
+
+c_tools() {
+  local p=()
+  [[ $FIRMWARE == yes ]] && p+=(sys-kernel/linux-firmware)
+  [[ $FIRMWARE == yes && $DESKTOP != none ]] && p+=(sys-firmware/sof-firmware)
+  [[ $MICROCODE == yes ]] && p+=(sys-firmware/intel-microcode)
+  [[ -n $CH_ESP ]] && p+=(sys-fs/dosfstools)
+  [[ $LUKS == yes ]] && p+=(sys-fs/cryptsetup)
+  case "$ROOT_FS $(findmnt -no FSTYPE /home || true)" in *btrfs*) p+=(sys-fs/btrfs-progs) ;; esac
+  case "$ROOT_FS $(findmnt -no FSTYPE /home || true)" in *xfs*) p+=(sys-fs/xfsprogs) ;; esac
+  case "$ROOT_FS $(findmnt -no FSTYPE /home || true)" in *f2fs*) p+=(sys-fs/f2fs-tools) ;; esac
+  if (( ${#p[@]} )); then pkg "${p[@]}"; fi
+}
+
+grub_target() { if [[ -z $CH_ESP ]]; then echo i386-pc; elif [[ $(uefi_bits) == 32 ]]; then echo i386-efi; else echo x86_64-efi; fi; }
+
+c_bootloader() {
+  # installkernel pulls in dracut and, when chosen, GRUB. It comes before the
+  # kernel so that installing the kernel also makes the initramfs and menu entry.
+  local target disk num
+  "${EM[@]}" --newuse sys-kernel/installkernel
+  case $BOOTLOADER in
+    grub)
+      pkg sys-boot/grub
+      [[ $OS_PROBER == yes ]] && pkg sys-boot/os-prober
+      if ! grep -q '^# gentoo-install' /etc/default/grub 2>/dev/null; then
+        { echo; echo "# gentoo-install"
+          echo "GRUB_TIMEOUT=$BOOT_TIMEOUT"
+          echo "GRUB_CMDLINE_LINUX=\"$CMDLINE_COMMON\""
+          [[ $OS_PROBER == yes ]] && echo "GRUB_DISABLE_OS_PROBER=false"
+          :; } >> /etc/default/grub
+      fi
+      target=$(grub_target)
+      if [[ $target == i386-pc ]]; then grub-install --target=i386-pc "$CH_GRUB_DISK"
+      else
+        [[ $GRUB_REMOVABLE == yes ]] && grub-install --target="$target" --efi-directory="$CH_ESP_MOUNT" --removable
+        if ! grub-install --target="$target" --efi-directory="$CH_ESP_MOUNT" --bootloader-id=Gentoo; then
+          [[ $GRUB_REMOVABLE == yes ]] || return 1
+          warn "The firmware refused a boot entry; the fallback loader will be used."
+        fi
+      fi ;;
+    systemd-boot)
+      if [[ $INIT == systemd ]]; then "${EM[@]}" --oneshot --newuse sys-apps/systemd
+      else "${EM[@]}" --oneshot --newuse sys-apps/systemd-utils; fi
+      pkg sys-boot/efibootmgr
+      bootctl --esp-path="$CH_ESP_MOUNT" --no-variables --make-entry-directory=yes --entry-token=literal:gentoo install
+      printf 'timeout %s\nconsole-mode keep\n' "$BOOT_TIMEOUT" > "$CH_ESP_MOUNT/loader/loader.conf"
+      if ! efibootmgr | grep -q 'Gentoo (systemd-boot)'; then
+        disk=/dev/$(lsblk -no PKNAME "$CH_ESP" | head -1); num=$(cat "/sys/class/block/$(basename "$(readlink -f "$CH_ESP")")/partition")
+        efibootmgr --create --disk "$disk" --part "$num" --label 'Gentoo (systemd-boot)' --loader '\EFI\systemd\systemd-bootx64.efi' \
+          || warn "The firmware refused a boot entry; the fallback loader will be used."
+      fi
+      [[ $INIT == systemd ]] && systemctl enable systemd-boot-update.service ;;
+  esac
+  return 0
+}
+
+c_kernel() {
+  case $KERNEL in
+    dist-bin) pkg sys-kernel/gentoo-kernel-bin ;;
+    dist-src) pkg sys-kernel/gentoo-kernel ;;
+    sources) build_kernel ;;
+  esac
+}
+
+build_kernel() {
+  local saved="$STATE_REL/kernel.config" o
+  USE="symlink" pkg sys-kernel/gentoo-sources
+  [[ -e /usr/src/linux ]] || eselect kernel set 1
+  cd /usr/src/linux
+  if [[ ! -f .config ]]; then
+    if [[ -f $saved ]]; then cp "$saved" .config; else make defconfig; fi
+    # Whatever the starting point, this install must be able to boot.
+    for o in BLK_DEV_INITRD DEVTMPFS DEVTMPFS_MOUNT TMPFS TMPFS_POSIX_ACL CGROUPS EFI EFI_STUB EFIVAR_FS EFI_PARTITION \
+             BLK_DEV_SD BLK_DEV_NVME SATA_AHCI VIRTIO_PCI VIRTIO_BLK SCSI_VIRTIO USB_XHCI_HCD USB_STORAGE USB_UAS HID_GENERIC USB_HID \
+             VFAT_FS NLS_CODEPAGE_437 NLS_ISO8859_1 NLS_UTF8 EXT4_FS EXT4_FS_POSIX_ACL FHANDLE INOTIFY_USER SIGNALFD EPOLL \
+             FW_LOADER DRM_SIMPLEDRM SYSFB_SIMPLEFB FRAMEBUFFER_CONSOLE; do
+      ./scripts/config --enable "$o"
+    done
+    for o in PCI SCSI ATA NVME_CORE VIRTIO USB HID INPUT_EVDEV; do ./scripts/config --enable "$o"; done
+    case $ROOT_FS in btrfs) ./scripts/config --enable BTRFS_FS ;; xfs) ./scripts/config --enable XFS_FS ;; f2fs) ./scripts/config --enable F2FS_FS ;; esac
+    [[ $LUKS == yes ]] && for o in MD BLK_DEV_DM DM_CRYPT CRYPTO_AES CRYPTO_XTS CRYPTO_SHA256 CRYPTO_USER_API_SKCIPHER CRYPTO_USER_API_HASH; do ./scripts/config --enable "$o"; done
+    [[ $SWAP == zram ]] && ./scripts/config --enable ZSMALLOC --module ZRAM
+    # Distribution signing keys do not exist on this machine.
+    ./scripts/config --set-str SYSTEM_TRUSTED_KEYS "" --set-str SYSTEM_REVOCATION_KEYS "" --set-str MODULE_SIG_KEY "certs/signing_key.pem"
+    make olddefconfig
+  fi
+  [[ $KCONFIG_MENU == yes ]] && make menuconfig < /dev/tty > /dev/tty 2>&1
+  make -j"$JOBS"
+  make modules_install
+  make install
+}
+
+c_network() {
+  case $NETWORK in
+    networkmanager) pkg net-misc/networkmanager; svc NetworkManager NetworkManager.service ;;
+    dhcpcd) pkg net-misc/dhcpcd; svc dhcpcd dhcpcd.service ;;
+    iwd) pkg net-wireless/iwd net-misc/dhcpcd; svc iwd iwd.service; svc dhcpcd dhcpcd.service ;;
+    networkd)
+      printf '[Match]\nType=ether\nKind=!*\n\n[Network]\nDHCP=yes\n' > /etc/systemd/network/20-wired.network
+      systemctl enable systemd-networkd.service systemd-resolved.service ;;
+  esac
+}
+
+c_services() {
+  local s
+  if [[ $INIT == systemd ]]; then
+    systemd-machine-id-setup
+    systemctl preset-all --preset-mode=enable-only
+    # The presets enable networkd, which would then wait for a network at boot.
+    [[ $NETWORK == networkd ]] || systemctl disable systemd-networkd.service systemd-networkd-wait-online.service || true
+  fi
+  for s in $SERVICES; do
+    case $s in
+      ssh) pkg net-misc/openssh; svc sshd sshd.service ;;
+      cron) pkg sys-process/cronie; svc cronie cronie.service ;;
+      syslog) [[ $INIT == openrc ]] && { pkg app-admin/sysklogd; svc sysklogd -; } ;;
+      ntp) if [[ $INIT == systemd ]]; then systemctl enable systemd-timesyncd.service; else pkg net-misc/chrony; svc chronyd -; fi ;;
+      bluetooth) pkg net-wireless/bluez; svc bluetooth bluetooth.service ;;
+      cups) pkg net-print/cups; svc cupsd cups.service ;;
+      ufw) pkg net-firewall/ufw
+           # Rules are written to disk here and loaded at the first boot.
+           has_service ssh && ufw allow 22/tcp
+           sed -i 's/^ENABLED=.*/ENABLED=yes/' /etc/ufw/ufw.conf
+           svc ufw ufw.service boot ;;
+      tlp) pkg sys-power/tlp; svc tlp tlp.service ;;
+      docker) pkg app-containers/docker; svc docker docker.service ;;
+      libvirt) pkg app-emulation/libvirt app-emulation/qemu; svc libvirtd libvirtd.service ;;
+    esac
+  done
+  if [[ $SWAP == zram ]]; then
+    if [[ $INIT == systemd ]]; then
+      pkg sys-apps/zram-generator
+      printf '[zram0]\nzram-size = %s\ncompression-algorithm = zstd\n' "$((SWAP_GIB * 1024))" > /etc/systemd/zram-generator.conf
+    else
+      pkg sys-block/zram-init
+      printf 'load_on_start=yes\nunload_on_stop=yes\nnum_devices=1\ntype0=swap\nflag0=\nsize0=%s\nalgo0=zstd\nlabl0=zram_swap\n' \
+        "$((SWAP_GIB * 1024))" > /etc/conf.d/zram-init
+      svc zram-init - boot
+    fi
+  fi
+  if [[ $TRIM == yes ]]; then
+    if [[ $INIT == systemd ]]; then systemctl enable fstrim.timer
+    else pkg sys-process/cronie; svc cronie -; mkdir -p /etc/cron.weekly; printf '#!/bin/sh\nexec /sbin/fstrim -a\n' > /etc/cron.weekly/fstrim; chmod 755 /etc/cron.weekly/fstrim; fi
+  fi
+  return 0
+}
+
+c_desktop() {
+  [[ $DESKTOP == none ]] && return 0
+  local p=() dm; dm=$(effective_dm)
+  case $DESKTOP in
+    plasma) p=(kde-plasma/plasma-meta kde-apps/konsole kde-apps/dolphin kde-apps/kate) ;;
+    gnome) p=(gnome-base/gnome) ;;
+    gnome-light) p=(gnome-base/gnome-light) ;;
+    xfce) p=(x11-base/xorg-server xfce-base/xfce4-meta x11-terms/xfce4-terminal) ;;
+    cinnamon) p=(x11-base/xorg-server gnome-extra/cinnamon) ;;
+    mate) p=(x11-base/xorg-server mate-base/mate) ;;
+    lxqt) p=(x11-base/xorg-server lxqt-base/lxqt-meta) ;;
+    i3) p=(x11-base/xorg-server x11-apps/xinit x11-wm/i3 x11-misc/i3status x11-misc/dmenu x11-terms/xterm) ;;
+    sway) p=(gui-wm/sway gui-apps/swaybg gui-apps/waybar gui-apps/wmenu gui-terms/foot) ;;
+  esac
+  case $AUDIO in
+    pipewire) p+=(media-video/pipewire media-video/wireplumber) ;;
+    pulseaudio) p+=(media-sound/pulseaudio-daemon) ;;
+  esac
+  case $dm in
+    sddm) p+=(gui-apps/sddm) ;; gdm) p+=(gnome-base/gdm) ;; lightdm) p+=(x11-misc/lightdm x11-misc/lightdm-gtk-greeter) ;;
+  esac
+  [[ " $VIDEO_CARDS " == *" nvidia "* ]] && p+=(x11-drivers/nvidia-drivers)
+  [[ $NETWORK == networkmanager && $DESKTOP =~ ^(xfce|mate|lxqt|i3|sway)$ ]] && p+=(gnome-extra/nm-applet)
+  [[ $INIT == openrc && $dm != none ]] && p+=(gui-libs/display-manager-init)
+  pkg "${p[@]}"
+
+  mkdir -p /etc/X11/xorg.conf.d
+  printf 'Section "InputClass"\n    Identifier "keyboard"\n    MatchIsKeyboard "on"\n    Option "XkbLayout" "%s"\nEndSection\n' "$XKB_LAYOUT" \
+    > /etc/X11/xorg.conf.d/00-keyboard.conf
+  if [[ $INIT == openrc ]]; then
+    rc-update add dbus default
+    rc-update add elogind boot
+    if [[ $dm != none ]]; then
+      sed -i "s/^DISPLAYMANAGER=.*/DISPLAYMANAGER=\"$dm\"/" /etc/conf.d/display-manager
+      rc-update add display-manager default
+    fi
+  else
+    if [[ $dm != none ]]; then systemctl enable "$dm.service"; systemctl set-default graphical.target; fi
+    [[ $AUDIO == pipewire ]] && systemctl --global enable pipewire.socket pipewire-pulse.socket wireplumber.service
+  fi
+  return 0
+}
+
+c_nvidia() { # without a desktop c_desktop does not install the driver
+  if [[ $DESKTOP == none && " $VIDEO_CARDS " == *" nvidia "* ]]; then pkg x11-drivers/nvidia-drivers; fi
+}
+
+c_users() {
+  local name admin shell full groups g want
+  case $PRIV_TOOL in
+    sudo) pkg app-admin/sudo; mkdir -p /etc/sudoers.d
+          echo '%wheel ALL=(ALL:ALL) ALL' > /etc/sudoers.d/10-wheel; chmod 440 /etc/sudoers.d/10-wheel; visudo -c ;;
+    doas) pkg app-admin/doas; echo 'permit persist :wheel' > /etc/doas.conf; chmod 600 /etc/doas.conf; doas -C /etc/doas.conf ;;
+  esac
+  while IFS='|' read -r -u 3 name admin shell full; do
+    [[ -n $name ]] || continue
+    case $shell in zsh) pkg app-shells/zsh ;; fish) pkg app-shells/fish ;; esac
+    want="audio video input usb plugdev render pipewire"
+    [[ $admin == yes ]] && want+=" wheel lpadmin libvirt kvm"
+    groups=""; for g in $want; do getent group "$g" >/dev/null && groups+=",$g"; done
+    if id "$name" >/dev/null 2>&1; then usermod -aG "${groups#,}" "$name"
+    else useradd -m -c "$full" -G "${groups#,}" -s "/bin/$shell" "$name"; fi
+    printf '%s:%s\n' "$name" "$(user_hash "$name")" | chpasswd -e
+  done 3<<<"$USERS"
+  if [[ -n $ROOT_HASH ]]; then printf 'root:%s\n' "$ROOT_HASH" | chpasswd -e; else passwd -l root; fi
+}
+
+c_extra() {
+  # shellcheck disable=SC2086
+  if [[ -n $EXTRA_PKGS ]]; then pkg $EXTRA_PKGS; fi
+}
+
+c_finish() {
+  local k
+  if [[ $BOOTLOADER == grub ]]; then grub-mkconfig -o /boot/grub/grub.cfg; fi
+  # Do not report success for a system that has nothing to boot.
+  k=$(find /boot "$CH_ESP_MOUNT" -type f \( -name 'kernel-*' -o -name 'vmlinuz-*' -o -name linux \) 2>/dev/null | head -1) || true
+  [[ -n $k ]] || { echo "No kernel was found in /boot."; return 1; }
+  k=$(find /boot "$CH_ESP_MOUNT" -type f \( -name 'initramfs-*' -o -name initrd \) 2>/dev/null | head -1) || true
+  [[ -n $k ]] || { echo "No initramfs was found in /boot."; return 1; }
+  if [[ $BOOTLOADER == grub ]]; then grep -qE '^\s*linux' /boot/grub/grub.cfg || { echo "grub.cfg has no Linux entry."; return 1; }; fi
+  if [[ $NETWORK == networkd ]]; then
+    # /etc/resolv.conf can be a leftover mount or file from the installation.
+    ln -sfn ../run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
+  fi
+}
+
+chroot_main() {
+  local steps s name fn
+  [[ -r $STATE_REL/config && -r $STATE_REL/runtime ]] || die "This mode is run by the installer."
+  set_defaults
+  load_settings "$STATE_REL/config"
+  # shellcheck source=/dev/null
+  . "$STATE_REL/runtime"
+  set +u; . /etc/profile; set -u
+  export NOCOLOR=true PAGER=cat CONFIG_PROTECT_MASK="/etc/portage" SYSTEMD_RELAX_ESP_CHECKS=1
+  cd /
+  # Finished steps leave a marker, so running this again continues.
+  steps=("sync|Downloading the package repository" "profile|Selecting the profile" "locale|Locale, keyboard and time"
+    "hostname|Hostname" "cpuflags|Detecting CPU features")
+  [[ $UPDATE_WORLD == yes ]] && steps+=("world|Updating the base system")
+  steps+=("tools|Firmware and filesystem tools" "bootloader|Bootloader" "kernel|Kernel" "network|Network" "services|Services"
+    "desktop|Desktop" "nvidia|Graphics driver" "users|Users and passwords" "extra|Extra packages" "finish|Final checks")
+  for s in "${steps[@]}"; do
+    fn=${s%%|*}; name=${s#*|}
+    [[ -e $STATE_REL/done.$fn ]] && { info "Already done: $name"; continue; }
+    step "[$(date +%H:%M)] $name" "c_$fn"
+    touch "$STATE_REL/done.$fn"
+  done
+  # Removes the password hashes along with the rest of the state.
+  rm -rf "$STATE_REL"
+  msg "The new system is installed."
+}
+
+############################## entry point ##############################
+
+usage() {
+  cat <<USAGE
+gentoo-install $VERSION - menu-driven Gentoo installer (amd64)
+
+  gentoo-install [--config FILE] [--dry-run]
+
+  --config FILE  start with a saved configuration
+  --dry-run      go through the menus and print what would be done;
+                 does not touch any disk
+USAGE
+}
+
+check_live() {
+  local t missing=()
+  [[ $(uname -m) == x86_64 ]] || die "Only amd64 (x86_64) is supported."
+  for t in dialog lsblk openssl awk sed; do have "$t" || missing+=("$t"); done
+  if (( ! DRY_RUN )); then
+    (( EUID == 0 )) || die "Run this as root."
+    for t in sgdisk wipefs partprobe mkfs.ext4 mkfs.vfat wget gpg tar xz blkid chroot udevadm; do have "$t" || missing+=("$t"); done
+  fi
+  (( ${#missing[@]} == 0 )) || die "Missing tools: ${missing[*]}. The official Gentoo live media have them."
+}
+
+main() {
+  local config=""
+  while (( $# )); do
+    case $1 in
+      --chroot-stage) chroot_main; exit ;;
+      --config) config=${2:-}; [[ -r $config ]] || die "Cannot read '$config'."; shift ;;
+      --dry-run) DRY_RUN=1 ;;
+      -h|--help) usage; exit ;;
+      --version) echo "$VERSION"; exit ;;
+      *) usage; exit 2 ;;
+    esac
+    shift
+  done
+  check_live
+  set_defaults
+  [[ -n $config ]] && load_settings "$config"
+  (( DRY_RUN )) && TARGET=$(mktemp -d)
+  main_menu
+  clear
+  # Only the live screen sees the prompts; the log gets everything else.
+  install_all 2>&1 | tee "$LOG"
+  local rc=${PIPESTATUS[0]}
+  if (( DRY_RUN )); then rm -rf "$TARGET"; exit "$rc"; fi
+  (( rc == 0 )) || { warn "Log: $LOG"; exit 1; }
+  install -m 600 "$LOG" "$TARGET/var/log/gentoo-install.log"
+  plan_partitions
+  if confirm "Done" "Gentoo is installed.\n\nThe log is in /var/log/gentoo-install.log on the new system.\n\nUnmount everything and reboot now?"; then
+    clear; close_target; reboot
+  else
+    clear; echo "The new system is mounted on $TARGET. Enter it with: chroot $TARGET /bin/bash --login"
+  fi
+}
+
+[[ ${GI_LIB:-} == 1 ]] || main "$@"
